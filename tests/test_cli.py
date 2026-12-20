@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from support import (
+    FakeClock,
+    FakeTransport,
+    ethereum_fixture,
+    fixture_bytes,
+    json_response,
+    rpc_method,
+)
+
+from watchlab import cli
+from watchlab.client import Client
+from watchlab.http import Response
+
+BTC = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+ETH = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+SEED = " ".join(["abandon"] * 11 + ["about"])
+
+
+def recorded(name: str, url: str) -> Response:
+    return Response(200, {}, fixture_bytes(name), url)
+
+
+def handler(method: str, url: str, body: bytes | None) -> Response:
+    if "blockstream" in url:
+        return recorded("bitcoin_blockstream.json", url)
+    if "mempool" in url:
+        return recorded("bitcoin_mempool.json", url)
+    if "publicnode" in url or "cloudflare" in url:
+        return recorded(ethereum_fixture(rpc_method(body)), url)
+    if "solana" in url:
+        return recorded("solana_getBalance.json", url)
+    raise AssertionError(f"unexpected url {url}")
+
+
+@pytest.fixture
+def offline(monkeypatch: pytest.MonkeyPatch) -> FakeTransport:
+    transport = FakeTransport(handler)
+    clock = FakeClock()
+
+    def build(args: object) -> Client:
+        return Client(transport=transport, min_request_interval=0, sleep=clock.sleep, clock=clock)
+
+    monkeypatch.setattr(cli, "_client", build)
+    return transport
+
+
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == "watchlab 0.1.0"
+
+
+def test_help_without_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main([]) == 0
+    out = capsys.readouterr().out
+    assert "watchlab validate" in out
+    assert "Public addresses only" in out
+
+
+def test_balance_table(offline: FakeTransport, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main([BTC, ETH]) == 0
+    captured = capsys.readouterr()
+    assert "57.88500744 BTC" in captured.out
+    assert "5.974594554434635565 ETH" in captured.out
+    assert "p2pkh" in captured.out
+    assert "blockstream" in captured.out
+    assert "not a value in money" in captured.err
+
+
+def test_balance_json(offline: FakeTransport, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--json", BTC]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    result = payload["results"][0]
+    assert result["chain"] == "bitcoin"
+    assert result["kind"] == "p2pkh"
+    assert result["balance"]["amount"] == 5788500744
+    assert result["balance"]["formatted"] == "57.88500744"
+    assert result["balance"]["provider"] == "blockstream"
+
+
+def test_unavailable_balance_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    transport = FakeTransport(lambda method, url, body: json_response({"error": "down"}, status=502))
+    monkeypatch.setattr(
+        cli,
+        "_client",
+        lambda args: Client(transport=transport, max_retries=0, min_request_interval=0),
+    )
+    assert cli.main([BTC]) == 1
+    out = capsys.readouterr().out
+    assert "unavailable" in out
+    assert "0 BTC" not in out
+
+
+def test_validate_ok(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["validate", BTC, ETH]) == 0
+    out = capsys.readouterr().out
+    assert out.count("ok") == 2
+    assert "p2pkh" in out and "account" in out
+
+
+def test_validate_refuses_and_hides_a_seed_phrase(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["validate", SEED]) == 1
+    out = capsys.readouterr().out
+    assert "refused" in out
+    assert "seed phrase" in out
+    assert "abandon abandon" not in out
+    assert "abandon" not in out
+
+
+def test_validate_invalid_address(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["validate", "nope"]) == 1
+    assert "invalid" in capsys.readouterr().out
+
+
+def test_validate_json(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["validate", "--json", BTC]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["results"][0]["valid"] is True
+    assert payload["results"][0]["address"] == BTC
+
+
+def test_providers_listing(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["providers"]) == 0
+    out = capsys.readouterr().out
+    for endpoint in ("blockstream.info", "mempool.space", "publicnode", "solana"):
+        assert endpoint in out
+
+
+def test_providers_json(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["providers", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    chains = {item["chain"] for item in payload["providers"]}
+    assert chains == {"bitcoin", "ethereum", "solana"}
